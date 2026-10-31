@@ -440,6 +440,8 @@ lnet_msg_alloc(void)
 	struct lnet_msg *msg;
 
 	msg = kmem_cache_zalloc(lnet_msg_cachep, GFP_NOFS);
+	if (msg)
+		INIT_LIST_HEAD(&msg->msg_md_link);
 
 	return (msg);
 }
@@ -697,6 +699,9 @@ int lnet_send_ping(struct lnet_nid *dest_nid, struct lnet_handle_md *mdh,
 		   bool recovery);
 void lnet_return_tx_credits_locked(struct lnet_msg *msg);
 void lnet_return_rx_credits_locked(struct lnet_msg *msg);
+void lnet_md_cancel_txwait_locked(struct lnet_libmd *md,
+				  struct list_head *cancelled);
+void lnet_finalize_cancelled(struct list_head *cancelled);
 void lnet_schedule_blocked_locked(struct lnet_rtrbufpool *rbp);
 void lnet_drop_routed_msgs_locked(struct list_head *list, int cpt);
 int lnet_discover_nid_metadata(struct lnet_processid *id,

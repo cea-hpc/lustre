@@ -110,9 +110,25 @@ struct lnet_rsp_tracker {
 	struct lnet_handle_md rspt_mdh;
 };
 
+/*
+ * The LNet queue on which a message waits before LNet gives it to the LND.
+ * See lnet_md_cancel_txwait_locked() for the locks that protect each state.
+ */
+enum lnet_msg_txwait {
+	LNET_MSG_TXWAIT_NONE = 0,
+	/* on lpni_txq of msg_txpeer, for a peer tx credit */
+	LNET_MSG_TXWAIT_PEER,
+	/* on tq_delayed of msg_txni, for an NI tx credit */
+	LNET_MSG_TXWAIT_NI,
+	/* on lp_dc_pendq of msg_dc_peer, for peer discovery */
+	LNET_MSG_TXWAIT_DISCOVERY,
+};
+
 struct lnet_msg {
 	struct list_head	msg_activelist;
 	struct list_head	msg_list;	/* Q for credits/MD */
+	/* on md_msgs of msg_md, under lnet_res_lock of the MD */
+	struct list_head	msg_md_link;
 
 	struct lnet_processid	msg_target;
 	/* Primary NID of the source. */
@@ -128,6 +144,9 @@ struct lnet_msg {
 	struct lnet_nid		msg_src_nid_param;
 	struct lnet_nid		msg_rtr_nid_param;
 
+	/* the number of times a transmission has been retried */
+	int			msg_retry_count;
+
 	/*
 	 * Deadline for the message after which it will be finalized if it
 	 * has not completed.
@@ -142,10 +161,12 @@ struct lnet_msg {
 	enum lnet_msg_hstatus	msg_health_status;
 	/* This is a recovery message */
 	bool			msg_recovery;
-	/* the number of times a transmission has been retried */
-	int			msg_retry_count;
 	/* flag to indicate that we do not want to resend this message */
 	bool			msg_no_resend;
+	/* enum lnet_msg_txwait, set under the queue locks, not a bit field */
+	u8			msg_txwait;
+	/* peer whose lp_dc_pendq holds this message */
+	struct lnet_peer	*msg_dc_peer;
 
 	/* committed for sending */
 	unsigned int		msg_tx_committed:1;
@@ -231,6 +252,8 @@ struct lnet_libmd {
 	unsigned int		 md_niov;	/* # frags at end of struct */
 	void		        *md_user_ptr;
 	struct lnet_rsp_tracker *md_rspt_ptr;
+	/* messages attached to this MD, linked by msg_md_link */
+	struct list_head	 md_msgs;
 	lnet_handler_t		 md_handler;
 	struct lnet_handle_md	 md_bulk_handle;
 	/* provider of the P2P DMA pages, see lnet_p2p_provider() */

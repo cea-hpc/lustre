@@ -1,0 +1,137 @@
+# ---
+# jira: LU-21085
+# keywords: [lnet, health]
+# requires:
+#   client_version: v2_17_90
+# modifies: [lnet]
+# observes: []
+# subtests:
+#   271: MD unlink cancels a message that waits for a peer credit
+#   272: MD unlink cancels a message that waits for an NI credit
+# ...
+
+# Print the tx credit count of local NI $1. The NI must use one CPT.
+ni_tx_credits() {
+	$LCTL get_param -n nis | awk -v nid=$1 '$1 == nid {print $8; exit}'
+}
+
+# Wait up to $3 seconds for the command $1 to print $2
+wait_tx_credits() {
+	local i
+
+	for ((i = 0; i < $3 * 10; i++)); do
+		[[ $($1) == $2 ]] && return 0
+		sleep 0.1
+	done
+	return 1
+}
+
+# The remote node sends $1 pings to us, and we delay the replies. The
+# replies hold all $1 credits that the command $3 prints. Then we ping $2,
+# and our GET waits on the queue of those credits. At its timeout,
+# lnet_ping() unlinks its MD. The unlink must cancel the queued GET, so
+# that the ping does not wait for a credit.
+md_unlink_cancel_check() {
+	local ncred=$1
+	local target=$2
+	local credits=$3
+	local lnid=${LNIDS[0]}
+	local rnid=${RNIDS[0]}
+
+	# Each delayed reply holds one peer tx credit and one NI tx credit
+	add_delay_rule -s $lnid -d $rnid -r 1 -m REPLY -l 60
+
+	local cmd="for ((i = 0; i < $ncred; i++)); do"
+
+	cmd+=" $LNETCTL ping --timeout 70 $lnid > /dev/null & done; wait"
+	do_node --quiet $RNODE "$cmd" &
+	local rpid=$!
+
+	wait_tx_credits "$credits" 0 20
+	local rc_held=$?
+
+	local start=$SECONDS
+	local rc_ping=0
+
+	$LNETCTL ping --timeout 5 $target > /dev/null &
+	local ppid=$!
+
+	wait_tx_credits "$credits" -1 4
+	local rc_queued=$?
+
+	wait $ppid || rc_ping=$?
+	local elapsed=$((SECONDS - start))
+
+	echo "ping $target returned rc = $rc_ping after $elapsed seconds"
+	echo "credits after the ping: $($credits)"
+
+	del_delay_rule -a
+	wait $rpid
+
+	# All of the credits must come back
+	wait_tx_credits "$credits" $ncred 20
+	local rc_free=$?
+
+	((rc_held == 0)) || error "credits were not all held: $($credits)"
+	((rc_queued == 0)) || error "ping to $target did not wait for a credit"
+	((rc_ping != 0)) || error "ping to $target passed with no credit"
+	((elapsed < 20)) || error "ping to $target took $elapsed seconds"
+	((rc_free == 0)) || error "credits did not come back: $($credits)"
+}
+
+test_271() {
+	setup_health_test false || return $?
+
+	local rnid=${RNIDS[0]}
+	local pcs=$(lnet_peer_max_tx_credits $rnid)
+
+	[[ -n $pcs ]] || error "Cannot find peer credits for $rnid"
+
+	# Our GET to $rnid waits on lpni_txq for a peer credit
+	md_unlink_cancel_check $pcs $rnid "lnet_peer_tx_credits $rnid"
+
+	cleanup_health_test
+}
+test_272() {
+	setup_health_test false || return $?
+
+	local lnid=${LNIDS[0]}
+	local net=${lnid#*@}
+	local ncred=4
+	# A second peer on the local net. Nothing uses this address. LNet
+	# queues our GET before the LND tries to connect.
+	local nid2=192.0.2.1@$net
+
+	# Put the NI on one CPT, and give it as many credits as one peer.
+	# Then the delayed replies to the remote node hold all NI credits.
+	# Our GET to $nid2 gets a peer credit, and waits on tq_delayed for
+	# an NI credit.
+	do_lnetctl set discovery 0 || error "Failed to disable discovery"
+	do_lnetctl net del --net $net || error "Failed to delete $net"
+	do_lnetctl net add --net $net --if ${INTERFACES[0]} --cpt "[0]" \
+		--credits $ncred --peer-credits $ncred ||
+		error "Failed to add $net with $ncred credits"
+
+	LNIDS=( $($LCTL list_nids | xargs echo) )
+	lnid=${LNIDS[0]}
+
+	# A connect from the remote node fails while we have no NI. The
+	# remote LND then fails all sends to us until its retry interval
+	# ends. Wait until the remote node can ping us.
+	local i
+
+	for ((i = 0; i < 60; i++)); do
+		do_node --quiet $RNODE $LNETCTL ping --timeout 2 $lnid \
+			> /dev/null && break
+		sleep 1
+	done
+	((i < 60)) || error "$RNODE cannot ping $lnid"
+	echo "$RNODE pinged $lnid after $i retries"
+
+	wait_tx_credits "ni_tx_credits $lnid" $ncred 5 ||
+		error "NI $lnid tx credits: $(ni_tx_credits $lnid), not $ncred"
+
+	md_unlink_cancel_check $ncred $nid2 "ni_tx_credits $lnid"
+
+	cleanup_health_test
+}

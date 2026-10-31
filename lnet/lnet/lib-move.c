@@ -630,6 +630,22 @@ lnet_check_message_drop(struct lnet_ni *ni, struct lnet_peer_ni *lpni,
 	return -EHOSTUNREACH;
 }
 
+/*
+ * Finalize @msg with -ECANCELED because LNetMDUnlink() aborted its MD. Set
+ * msg_health_status to OK, so that an unlink does not lower the health of the
+ * NI or peer.
+ */
+static void
+lnet_msg_cancel(struct lnet_msg *msg, const char *where)
+{
+	CDEBUG(D_NET, "msg %p %s to %s cancelled %s\n",
+	       msg, lnet_msgtyp2str(msg->msg_type),
+	       libcfs_idstr(&msg->msg_target), where);
+	msg->msg_no_resend = true;
+	msg->msg_health_status = LNET_MSG_STATUS_OK;
+	lnet_finalize(msg, -ECANCELED);
+}
+
 /**
  * lnet_post_send_locked() - prepares and sends a message
  * @msg: The message to be sent.
@@ -701,12 +717,8 @@ lnet_post_send_locked(struct lnet_msg *msg, int do_send)
 
 		CNETERR("Aborting message for %s: LNetM[DE]Unlink() already called on the MD/ME.\n",
 			libcfs_idstr(&msg->msg_target));
-		if (do_send) {
-			msg->msg_no_resend = true;
-			CDEBUG(D_NET, "msg %p to %s canceled and will not be resent\n",
-			       msg, libcfs_idstr(&msg->msg_target));
-			lnet_finalize(msg, -ECANCELED);
-		}
+		if (do_send)
+			lnet_msg_cancel(msg, "at dequeue, no resend");
 
 		lnet_net_lock(cpt);
 		return -ECANCELED;
@@ -726,6 +738,7 @@ lnet_post_send_locked(struct lnet_msg *msg, int do_send)
 
 		if (lp->lpni_txcredits < 0) {
 			msg->msg_tx_delayed = 1;
+			msg->msg_txwait = LNET_MSG_TXWAIT_PEER;
 			list_add_tail(&msg->msg_list, &lp->lpni_txq);
 			spin_unlock(&lp->lpni_lock);
 			return LNET_CREDIT_WAIT;
@@ -746,6 +759,7 @@ lnet_post_send_locked(struct lnet_msg *msg, int do_send)
 
 		if (tq->tq_credits < 0) {
 			msg->msg_tx_delayed = 1;
+			msg->msg_txwait = LNET_MSG_TXWAIT_NI;
 			list_add_tail(&msg->msg_list, &tq->tq_delayed);
 			return LNET_CREDIT_WAIT;
 		}
@@ -923,6 +937,7 @@ lnet_return_tx_credits_locked(struct lnet_msg *msg)
 			msg2 = list_first_entry(&tq->tq_delayed,
 						struct lnet_msg, msg_list);
 			list_del(&msg2->msg_list);
+			msg2->msg_txwait = LNET_MSG_TXWAIT_NONE;
 
 			LASSERT(msg2->msg_txni == ni);
 			LASSERT(msg2->msg_tx_delayed);
@@ -951,6 +966,7 @@ lnet_return_tx_credits_locked(struct lnet_msg *msg)
 			msg2 = list_first_entry(&txpeer->lpni_txq,
 						struct lnet_msg, msg_list);
 			list_del(&msg2->msg_list);
+			WRITE_ONCE(msg2->msg_txwait, LNET_MSG_TXWAIT_NONE);
 			spin_unlock(&txpeer->lpni_lock);
 
 			LASSERT(msg2->msg_txpeer == txpeer);
@@ -991,6 +1007,155 @@ lnet_return_tx_credits_locked(struct lnet_msg *msg)
 	if (txpeer != NULL) {
 		msg->msg_txpeer = NULL;
 		lnet_peer_ni_decref_locked(txpeer);
+	}
+}
+
+/*
+ * Take @msg off the LNet queue on which it waits for a credit or for
+ * discovery. Return true if @msg was on a queue. The caller then owns
+ * @msg and must finalize it.
+ *
+ * The caller holds lnet_res_lock() of the MD of @msg. Thus @msg stays
+ * attached to the MD, and stays valid.
+ */
+static bool
+lnet_msg_cancel_txwait(struct lnet_msg *msg)
+{
+	struct lnet_peer_ni *lpni;
+	struct lnet_tx_queue *tq;
+	struct lnet_peer *lp;
+	bool removed = false;
+	bool committed;
+	u8 txwait;
+	int cpt;
+
+	/* LNet commits a message under lnet_net_lock() of its new CPT, and
+	 * sets msg_tx_cpt before msg_tx_committed in the same word. Thus
+	 * lnet_net_lock(msg_tx_cpt) keeps msg_tx_cpt, msg_txni, msg_txpeer
+	 * and the NI state stable. The PEER state can still go to NONE under
+	 * lpni_lock alone. Read msg_tx_committed only once: another CPT can
+	 * commit the message after the loop.
+	 */
+	for (;;) {
+		cpt = msg->msg_tx_cpt;
+		lnet_net_lock(cpt);
+		committed = msg->msg_tx_committed;
+		if (!committed || msg->msg_tx_cpt == cpt)
+			break;
+		lnet_net_unlock(cpt);
+	}
+	txwait = READ_ONCE(msg->msg_txwait);
+
+	if (!committed) {
+		/* lnet_peer_queue_message() and the lp_dc_pendq splice in
+		 * lnet_peer_discovery_complete() hold LNET_LOCK_EX, which
+		 * excludes us. A message on lp_dc_pendq keeps the peer on a
+		 * discovery list, and that list holds a peer ref. Thus the
+		 * peer cannot be freed while the message is on lp_dc_pendq.
+		 */
+		if (txwait == LNET_MSG_TXWAIT_DISCOVERY) {
+			lp = msg->msg_dc_peer;
+			spin_lock(&lp->lp_lock);
+			list_del_init(&msg->msg_list);
+			spin_unlock(&lp->lp_lock);
+			msg->msg_txwait = LNET_MSG_TXWAIT_NONE;
+			msg->msg_dc_peer = NULL;
+			removed = true;
+		}
+	} else if (txwait == LNET_MSG_TXWAIT_NI) {
+		/* lnet_net_lock(msg_tx_cpt) protects tq_delayed. The message
+		 * keeps its peer credit. lnet_finalize() gives back that
+		 * credit and sends the next message on lpni_txq.
+		 */
+		tq = msg->msg_txni->ni_tx_queues[cpt];
+		list_del_init(&msg->msg_list);
+		msg->msg_txwait = LNET_MSG_TXWAIT_NONE;
+		msg->msg_tx_delayed = 0;
+		msg->msg_txcredit = 0;
+		tq->tq_credits++;
+		atomic_inc(&msg->msg_txni->ni_tx_credits);
+		LASSERT((tq->tq_credits < 0) == !list_empty(&tq->tq_delayed));
+		removed = true;
+	} else if (txwait == LNET_MSG_TXWAIT_PEER) {
+		/* lnet_return_tx_credits_locked() can take the message off
+		 * lpni_txq under another CPT lock. Thus check again under
+		 * lpni_lock. The message only waits for a peer credit. Give
+		 * back its credit count, and do not send another message.
+		 */
+		lpni = msg->msg_txpeer;
+		spin_lock(&lpni->lpni_lock);
+		if (msg->msg_txwait == LNET_MSG_TXWAIT_PEER) {
+			list_del_init(&msg->msg_list);
+			msg->msg_txwait = LNET_MSG_TXWAIT_NONE;
+			msg->msg_tx_delayed = 0;
+			msg->msg_peertxcredit = 0;
+			lpni->lpni_txqnob -= msg->msg_len +
+					     sizeof(struct lnet_hdr_nid4);
+			LASSERT(lpni->lpni_txqnob >= 0);
+			lpni->lpni_txcredits++;
+			LASSERT((lpni->lpni_txcredits < 0) ==
+				!list_empty(&lpni->lpni_txq));
+			removed = true;
+		}
+		spin_unlock(&lpni->lpni_lock);
+	}
+	lnet_net_unlock(cpt);
+
+	return removed;
+}
+
+/**
+ * lnet_md_cancel_txwait_locked() - Take the queued messages of an MD off
+ * their LNet queues
+ * @md: MD that LNetMDUnlink() aborts
+ * @cancelled: list that gets the messages, linked by msg_list
+ *
+ * Take each message of @md that waits on lpni_txq, tq_delayed or
+ * lp_dc_pendq off that queue, and give back the credits that the message
+ * took to wait. Messages that the LND holds do not change. Call
+ * lnet_finalize_cancelled() on @cancelled after lnet_res_unlock().
+ *
+ * Lock order: lnet_res_lock(MD CPT), then lnet_net_lock(message CPT),
+ * then lpni_lock or lp_lock. lnet_attach_rsp_tracker() also takes
+ * lnet_res_lock() before lnet_net_lock(). LNet takes lpni_lock and
+ * lp_lock inside lnet_net_lock().
+ *
+ * These locks protect the msg_txwait states:
+ * - LNET_MSG_TXWAIT_NI (tq_delayed): lnet_net_lock(msg_tx_cpt).
+ * - LNET_MSG_TXWAIT_PEER (lpni_txq): lpni_lock.
+ * - LNET_MSG_TXWAIT_DISCOVERY (lp_dc_pendq): LNET_LOCK_EX and lp_lock.
+ *   The lnet_net_lock() that we hold excludes LNET_LOCK_EX.
+ *
+ * Context: Hold lnet_res_lock() of the CPT of @md.
+ */
+void
+lnet_md_cancel_txwait_locked(struct lnet_libmd *md,
+			     struct list_head *cancelled)
+{
+	struct lnet_msg *msg;
+
+	list_for_each_entry(msg, &md->md_msgs, msg_md_link) {
+		if (lnet_msg_cancel_txwait(msg))
+			list_add_tail(&msg->msg_list, cancelled);
+	}
+}
+
+/**
+ * lnet_finalize_cancelled() - Finalize the messages that
+ * lnet_md_cancel_txwait_locked() took off their queues
+ * @cancelled: the list of messages
+ *
+ * Context: Hold no LNet lock.
+ */
+void
+lnet_finalize_cancelled(struct list_head *cancelled)
+{
+	struct lnet_msg *msg;
+	struct lnet_msg *tmp;
+
+	list_for_each_entry_safe(msg, tmp, cancelled, msg_list) {
+		list_del_init(&msg->msg_list);
+		lnet_msg_cancel(msg, "in LNet queue on MD unlink");
 	}
 }
 
@@ -2036,10 +2201,15 @@ lnet_initiate_peer_discovery(struct lnet_peer_ni *lpni, struct lnet_msg *msg,
 	msg->msg_txpeer = NULL;
 	lnet_net_unlock(cpt);
 	rc = lnet_peer_queue_message(peer, msg);
+	if (rc == -ECANCELED)
+		lnet_msg_cancel(msg, "before discovery wait");
 	lnet_net_lock(cpt);
 
 	lnet_peer_ni_decref_locked(lpni);
 	lnet_peer_ni_decref_locked(new_lpni);
+
+	if (rc == -ECANCELED)
+		return LNET_DC_WAIT;
 
 	if (rc) {
 		msg->msg_sending = 1;
@@ -3087,7 +3257,12 @@ lnet_send(struct lnet_nid *src_nid, struct lnet_msg *msg,
 
 	rc = lnet_select_pathway(src_nid, dst_nid, msg, rtr_nid);
 	if (rc < 0) {
-		if (msg->msg_health_status == LNET_MSG_STATUS_OK) {
+		/* -ECANCELED: LNetMDUnlink() aborted the MD. As in
+		 * lnet_msg_cancel(), do not lower the health of the NI.
+		 */
+		if (rc == -ECANCELED) {
+			msg->msg_health_status = LNET_MSG_STATUS_OK;
+		} else if (msg->msg_health_status == LNET_MSG_STATUS_OK) {
 			if (rc == -EHOSTUNREACH)
 				msg->msg_health_status =
 					LNET_MSG_STATUS_REMOTE_ERROR;

@@ -286,6 +286,25 @@ lnet_peer_alloc(struct lnet_nid *nid)
 	return lp;
 }
 
+/*
+ * Move all messages on lp_dc_pendq to @list. After this call,
+ * lnet_md_cancel_txwait_locked() does not see the messages as queued.
+ * Call with lp_lock and LNET_LOCK_EX held. lnet_destroy_peer_locked()
+ * holds only a CPT lock, but a peer with messages on lp_dc_pendq is on a
+ * discovery list, so it cannot reach lnet_destroy_peer_locked().
+ */
+static void
+lnet_peer_dc_pendq_detach_locked(struct lnet_peer *lp, struct list_head *list)
+{
+	struct lnet_msg *msg;
+
+	list_for_each_entry(msg, &lp->lp_dc_pendq, msg_list) {
+		msg->msg_txwait = LNET_MSG_TXWAIT_NONE;
+		msg->msg_dc_peer = NULL;
+	}
+	list_splice_init(&lp->lp_dc_pendq, list);
+}
+
 void
 lnet_destroy_peer_locked(struct lnet_peer *lp)
 {
@@ -314,7 +333,7 @@ lnet_destroy_peer_locked(struct lnet_peer *lp)
 	 */
 	spin_lock(&the_lnet.ln_msg_resend_lock);
 	spin_lock(&lp->lp_lock);
-	list_splice(&lp->lp_dc_pendq, &the_lnet.ln_msg_resend);
+	lnet_peer_dc_pendq_detach_locked(lp, &the_lnet.ln_msg_resend);
 	spin_unlock(&lp->lp_lock);
 	spin_unlock(&the_lnet.ln_msg_resend_lock);
 	wake_up(&the_lnet.ln_dc_waitq);
@@ -2744,8 +2763,9 @@ __must_hold(&lp->lp_lock)
 
 /*
  * Add the message to the peer's lp_dc_pendq and queue the peer for discovery.
- * Returns 0 on success, or -ESHUTDOWN if discovery is no longer running, in
- * which case the message is not queued and the caller must finalize it.
+ * Returns 0 on success, -ESHUTDOWN if discovery is no longer running, or
+ * -ECANCELED if LNetMDUnlink() aborted the MD of the message. If not 0, the
+ * message is not queued and the caller must finalize it.
  */
 int
 lnet_peer_queue_message(struct lnet_peer *lp, struct lnet_msg *msg)
@@ -2769,8 +2789,18 @@ lnet_peer_queue_message(struct lnet_peer *lp, struct lnet_msg *msg)
 		lnet_net_unlock(LNET_LOCK_EX);
 		return -ESHUTDOWN;
 	}
+	/* LNetMDUnlink() sets LNET_MD_FLAG_ABORTED before it scans the MD
+	 * under a CPT lock. Thus it either sees this message on the queue,
+	 * or this check sees the flag.
+	 */
+	if (msg->msg_md && (msg->msg_md->md_flags & LNET_MD_FLAG_ABORTED)) {
+		lnet_net_unlock(LNET_LOCK_EX);
+		return -ECANCELED;
+	}
 	spin_lock(&lp->lp_lock);
 	list_add_tail(&msg->msg_list, &lp->lp_dc_pendq);
+	msg->msg_txwait = LNET_MSG_TXWAIT_DISCOVERY;
+	msg->msg_dc_peer = lp;
 	spin_unlock(&lp->lp_lock);
 	lnet_peer_queue_for_discovery(lp);
 	lnet_net_unlock(LNET_LOCK_EX);
@@ -2837,7 +2867,7 @@ static void lnet_peer_discovery_complete(struct lnet_peer *lp, int dc_error)
 		lp->lp_dc_error = dc_error;
 		lp->lp_state |= LNET_PEER_REDISCOVER;
 	}
-	list_splice_init(&lp->lp_dc_pendq, &pending_msgs);
+	lnet_peer_dc_pendq_detach_locked(lp, &pending_msgs);
 	spin_unlock(&lp->lp_lock);
 	list_del_init(&lp->lp_dc_list);
 	wake_up(&lp->lp_dc_waitq);

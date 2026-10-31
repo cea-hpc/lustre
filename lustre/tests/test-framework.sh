@@ -9050,6 +9050,31 @@ local_addr_list() {
 }
 
 # Description:
+#   Print the value of field $2 in the "peer show -v" block of peer NI $1
+lnet_peer_ni_field() {
+	$LNETCTL peer show -v --nid $1 |
+		awk -v nid=$1 -v key="$2:" '$1 == "-" && $2 == "nid:" {
+			f = ($3 == nid) } f && $1 == key { print $2; exit }'
+}
+
+# Description:
+#   Print the maximum tx credit count of the local node for peer NI $1
+lnet_peer_max_tx_credits() {
+	lnet_peer_ni_field $1 max_ni_tx_credits
+}
+
+# Description:
+#   Print the available tx credit count of the local node for peer NI $1.
+#   The count is below zero when messages wait for a credit.
+lnet_peer_tx_credits() {
+	local c=$(lnet_peer_ni_field $1 available_tx_credits)
+
+	# lnetctl prints a negative credit count as an unsigned value
+	((c > 2147483647)) && c=$((c - 4294967296))
+	echo $c
+}
+
+# Description:
 #   Returns list of interfaces configured for LNet
 lnet_if_list() {
 	local nids=( $($LCTL list_nids | xargs echo) )

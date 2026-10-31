@@ -440,6 +440,7 @@ lnet_msg_attach_md(struct lnet_msg *msg, struct lnet_libmd *md,
 	}
 
 	md->md_refcount++;
+	list_add_tail(&msg->msg_md_link, &md->md_msgs);
 	if (md->md_threshold != LNET_MD_THRESH_INF) {
 		LASSERT(md->md_threshold > 0);
 		md->md_threshold--;
@@ -1078,6 +1079,8 @@ lnet_msg_detach_md(struct lnet_msg *msg, int status)
 	/* Now it's safe to drop my caller's ref */
 	md->md_refcount--;
 	LASSERT(md->md_refcount >= 0);
+	LASSERT(msg->msg_txwait == LNET_MSG_TXWAIT_NONE);
+	list_del_init(&msg->msg_md_link);
 
 	unlink = lnet_md_unlinkable(md);
 	if (md->md_handler) {

@@ -49,6 +49,7 @@ lnet_md_unlink(struct lnet_libmd *md)
 	LASSERT(!list_empty(&md->md_list));
 	list_del_init(&md->md_list);
 	LASSERT(!(md->md_flags & LNET_MD_FLAG_HANDLING));
+	LASSERT(list_empty(&md->md_msgs));
 	lnet_md_free(md);
 }
 
@@ -146,6 +147,7 @@ lnet_md_build(const struct lnet_md *umd, int unlink)
 
 	lmd->md_niov = niov;
 	INIT_LIST_HEAD(&lmd->md_list);
+	INIT_LIST_HEAD(&lmd->md_msgs);
 	lmd->md_me = NULL;
 	lmd->md_start = umd->umd_start;
 	lmd->md_offset = 0;
@@ -463,6 +465,15 @@ EXPORT_SYMBOL(LNetMDBind);
  * Note that in both cases the unlinked field of the event is always set; no
  * more event will happen on the MD after such an event is logged.
  *
+ * LNet can still queue a message of the MD for a credit or for peer
+ * discovery. This function takes such a message off its queue and ends it
+ * with -ECANCELED. Thus this function can call the MD handler. The credits
+ * that the message gives back can send a message of another MD, so the
+ * handler of that MD can also run. Do not call this function from the
+ * handler of the same MD, or with a lock that the handler takes.
+ * A message that another thread took off its queue can end after this
+ * function returns. Thus wait for the unlinked event to release the buffer.
+ *
  * Return:
  * * %0 On success.
  * * %-ENOENT If @mdh does not point to a valid MD object.
@@ -474,6 +485,7 @@ LNetMDUnlink(struct lnet_handle_md mdh)
 	struct lnet_libmd *md = NULL;
 	struct lnet_rsp_tracker *rspt = NULL;
 	lnet_handler_t handler = NULL;
+	LIST_HEAD(cancelled);
 	int cpt;
 
 	LASSERT(the_lnet.ln_refcount > 0);
@@ -509,6 +521,13 @@ LNetMDUnlink(struct lnet_handle_md mdh)
 	if (md->md_rspt_ptr && md->md_refcount == 0)
 		rspt = lnet_detach_rsp_tracker(md, cpt);
 
+	/* A message that LNet still queues would hold the MD until a
+	 * credit returns or discovery ends. Take such messages off their
+	 * queues now. Messages that the LND holds complete as usual.
+	 */
+	if (md->md_refcount > 0)
+		lnet_md_cancel_txwait_locked(md, &cancelled);
+
 	lnet_md_unlink(md);
 
 	lnet_res_unlock(cpt);
@@ -518,6 +537,8 @@ LNetMDUnlink(struct lnet_handle_md mdh)
 
 	if (handler)
 		handler(&ev);
+
+	lnet_finalize_cancelled(&cancelled);
 
 	return 0;
 }
