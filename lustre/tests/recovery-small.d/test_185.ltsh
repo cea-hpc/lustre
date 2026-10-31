@@ -1,0 +1,299 @@
+# ---
+# jira: LU-21085
+# keywords: [ptlrpc, lnet, recovery]
+# requires:
+#   client_version: v2_17_90
+# modifies: [lnet, tunables]
+# observes: [stats]
+# subtests:
+#   185: aborted request in LNet is not a network error
+#   186: aborted CONNECT in LNet is not a timeout
+#   187: timed out request does not wait in LNet for a credit
+#   188: interrupted request does not wait in LNet for a credit
+# ...
+
+# Wait up to $3 seconds until the tx credit count for peer NI $2 is below $1
+wait_peer_tx_credits_below() {
+	local i
+
+	for ((i = 0; i < $3 * 10; i++)); do
+		(( $(lnet_peer_tx_credits $2) < $1 )) && return 0
+		sleep 0.1
+	done
+	return 1
+}
+
+# Print the number of messages that the LNet delay rules delayed
+net_delayed_count() {
+	$LCTL net_delay_list | awk '{
+		for (i = 1; i <= NF; i++)
+			if ($i ~ /^[0-9]+\/[0-9]+,$/) {
+				split($i, a, "/")
+				n += a[1]
+			}
+	} END { print n + 0 }'
+}
+
+# Hold all tx credits of the local node for peer NI $1. Each held LNet
+# ping (portal 0) keeps its credit for the delay. An LNet ping is not on
+# an import, so its delay does not make the import reconnect.
+hold_peer_tx_credits() {
+	local nid=$1
+	local credits=$(lnet_peer_max_tx_credits $nid)
+	local cnid=$($LCTL list_nids | head -n 1)
+	local i
+
+	[[ -n "$credits" && -n "$cnid" ]] ||
+		error "no tx credits for $nid, or no NID: '$credits' '$cnid'"
+	echo "$credits peer tx credits for $nid"
+
+	$LCTL net_delay_add -s $cnid -d $nid -r 1 -p 0 -l 90 ||
+		error "net_delay_add failed"
+	stack_trap "$LCTL net_delay_del -a 2> /dev/null || true"
+	for ((i = 0; i < credits; i++)); do
+		$LNETCTL ping --timeout 120 $nid > /dev/null 2>&1 &
+	done
+	wait_peer_tx_credits_below 1 $nid 20 ||
+		error "pings hold not all credits: $(lnet_peer_tx_credits $nid)"
+}
+
+# Keep the OSC import $1 connected: set its idle_timeout to 0, and restore
+# it at the end. obd_timeout limits idle_timeout to 5..50 seconds
+# (CONNECTION_SWITCH_MIN/MAX). It can be lower now than when the import set
+# its idle_timeout, so restore at most that limit.
+osc_idle_timeout_zero() {
+	local osc=$1
+	local idle=$($LCTL get_param -n $osc.idle_timeout)
+
+	$LCTL set_param $osc.idle_timeout=0
+	stack_trap "osc_idle_timeout_restore '$osc' $idle"
+}
+
+osc_idle_timeout_restore() {
+	local osc=$1
+	local idle=$2
+	local max=$($LCTL get_param -n timeout)
+
+	(( max > 50 )) && max=50
+	(( max < 5 )) && max=5
+	(( idle > max )) && idle=$max
+	$LCTL set_param $osc.idle_timeout=$idle
+}
+
+test_185() {
+	[[ $(facet_host client) != $(facet_host ost1) ]] ||
+		skip "need ost1 and client on different nodes"
+
+	local osc="osc.$FSNAME-OST0000-osc-[-0-9a-f]*"
+	local timeouts
+	local nreq
+	local snid
+	local cnid
+	local i
+
+	snid=$($LCTL get_param -n $osc.import |
+		awk -F'"' '/current_connection:/ { print $2 }')
+	cnid=$($LCTL list_nids | head -n 1)
+	[[ -n "$snid" && -n "$cnid" ]] || error "no NIDs: '$cnid' '$snid'"
+	# Send twice as many requests as there are peer credits
+	nreq=$(lnet_peer_max_tx_credits $snid)
+	[[ -n "$nreq" ]] || error "no tx credits for $snid"
+	nreq=$((nreq * 2))
+
+	mkdir $DIR/$tdir || error "mkdir $DIR/$tdir failed"
+	$LFS setstripe -i 0 -c 1 $DIR/$tdir || error "setstripe failed"
+	for ((i = 0; i < nreq; i++)); do
+		dd if=/dev/zero of=$DIR/$tdir/$tfile-$i bs=1M count=1 \
+			status=none ||
+			error "write $tfile-$i failed"
+	done
+	sync
+	# The deactivate drops the client locks without a cancel to the OST.
+	# A held ladvise that conflicts with one of them blocks an OST thread
+	# until the OST evicts the client.
+	cancel_lru_locks osc
+
+	local rif=$($LCTL get_param -n $osc.max_rpcs_in_flight)
+
+	$LCTL set_param $osc.max_rpcs_in_flight=$((nreq * 2))
+	stack_trap "$LCTL set_param $osc.max_rpcs_in_flight=$rif"
+
+	# Hold the OST_IO_PORTAL (6) requests in LNet. Each held request
+	# keeps a peer credit, and the others wait for a credit.
+	$LCTL net_delay_add -s $cnid -d $snid -r 1 -p 6 -l 10 ||
+		error "net_delay_add failed"
+	stack_trap "$LCTL net_delay_del -a 2> /dev/null || true"
+	for ((i = 0; i < nreq; i++)); do
+		$LFS ladvise -a willread -s 0 -e 1M $DIR/$tdir/$tfile-$i \
+			2> /dev/null &
+	done
+	wait_peer_tx_credits_below 0 $snid 5 ||
+		error "no request waits: $(lnet_peer_tx_credits $snid) credits"
+
+	# An abort must not look like a network error to the import.
+	timeouts=$($LCTL get_param -n $osc.import |
+		awk '/timeouts:/ { print $2 }')
+	$LCTL set_param $osc.active=0
+	stack_trap "$LCTL set_param $osc.active=1"
+	wait
+	$LCTL net_delay_del -a
+	$LCTL get_param $osc.import | grep -E "state:|timeouts:"
+	$LCTL get_param -n $osc.import | grep -q "state: DISCONN" &&
+		error "deactivated import is DISCONN"
+	(( $($LCTL get_param -n $osc.import |
+	     awk '/timeouts:/ { print $2 }') == timeouts )) ||
+		error "aborted requests counted as timeouts"
+
+	$LCTL set_param $osc.active=1
+	wait_osc_import_state client ost1 "\(FULL\|IDLE\)"
+}
+
+test_186() {
+	[[ $(facet_host client) != $(facet_host ost1) ]] ||
+		skip "need ost1 and client on different nodes"
+
+	local osc="osc.$FSNAME-OST0000-osc-[-0-9a-f]*"
+	local timeouts
+	local snid
+	local cnid
+	local dev
+	local pid
+	local i
+
+	dev=$($LCTL get_param -N $osc.import | cut -d. -f2)
+	snid=$($LCTL get_param -n $osc.import |
+		awk -F'"' '/current_connection:/ { print $2 }')
+	cnid=$($LCTL list_nids | head -n 1)
+	[[ -n "$dev" && -n "$snid" && -n "$cnid" ]] ||
+		error "no device or NIDs: '$dev' '$cnid' '$snid'"
+
+	# "recover" does not reconnect an IDLE import.
+	osc_idle_timeout_zero "$osc"
+	$LFS df $MOUNT > /dev/null
+	wait_osc_import_state client ost1 FULL
+
+	# Hold the OST CONNECT on OST_REQUEST_PORTAL (28) in LNet.
+	$LCTL net_delay_add -s $cnid -d $snid -r 1 -p 28 -l 10 ||
+		error "net_delay_add failed"
+	stack_trap "$LCTL net_delay_del -a 2> /dev/null || true"
+	$LCTL --device $dev recover &
+	pid=$!
+	for ((i = 0; i < 50; i++)); do
+		$LCTL get_param -n $osc.import | grep -q "state: CONNECTING" &&
+			(( $(net_delayed_count) > 0 )) && break
+		sleep 0.1
+	done
+	((i < 50)) || error "LNet does not hold the CONNECT"
+
+	# The abort status of a CONNECT is not a timeout.
+	timeouts=$($LCTL get_param -n $osc.import |
+		awk '/timeouts:/ { print $2 }')
+	$LCTL set_param $osc.active=0
+	stack_trap "$LCTL set_param $osc.active=1"
+	$LCTL net_delay_del -a
+
+	# The import counts a timeout before the CONNECT leaves the
+	# inflight count. Wait until the CONNECT completes.
+	for ((i = 0; i < 300; i++)); do
+		(( $($LCTL get_param -n $osc.import |
+		     awk '/inflight:/ { print $2 }') == 0 )) && break
+		sleep 0.1
+	done
+	$LCTL get_param $osc.import | grep -E "state:|timeouts:|inflight:"
+	((i < 300)) || error "aborted CONNECT did not complete"
+	(( $($LCTL get_param -n $osc.import |
+	     awk '/timeouts:/ { print $2 }') == timeouts )) ||
+		error "aborted CONNECT counted as a timeout"
+
+	$LCTL set_param $osc.active=1
+	wait $pid
+	wait_osc_import_state client ost1 "\(FULL\|IDLE\)"
+}
+
+test_187() {
+	[[ $(facet_host client) != $(facet_host ost1) ]] ||
+		skip "need ost1 and client on different nodes"
+
+	local osc="osc.$FSNAME-OST0000-osc-[-0-9a-f]*"
+	local start
+	local snid
+	local pid
+	local i
+
+	snid=$($LCTL get_param -n $osc.import |
+		awk -F'"' '/current_connection:/ { print $2 }')
+	[[ -n "$snid" ]] || error "no NID for $osc"
+
+	# Keep the import FULL. A statfs does not wait for an IDLE import.
+	osc_idle_timeout_zero "$osc"
+	$LFS df $MOUNT > /dev/null
+	wait_osc_import_state client ost1 FULL
+
+	hold_peer_tx_credits $snid
+
+	# A statfs from procfs is not resent. It gets no credit and waits
+	# on lpni_txq. Let the cached statfs (1s) expire first.
+	sleep 2
+	start=$SECONDS
+	$LCTL get_param -n $osc.kbytesfree > /dev/null 2>&1 &
+	pid=$!
+	wait_peer_tx_credits_below 0 $snid 5 ||
+		error "statfs did not wait for a credit"
+
+	# When the statfs times out, the request MD unlink takes it off
+	# lpni_txq. Without the unlink, the statfs waits until the delay
+	# ends.
+	for ((i = 0; i < 60; i++)); do
+		kill -0 $pid 2> /dev/null || break
+		sleep 1
+	done
+	kill -0 $pid 2> /dev/null &&
+		error "timed out statfs waited for a credit"
+	echo "statfs ended after $((SECONDS - start))s"
+
+	$LCTL net_delay_del -a
+	wait
+	wait_osc_import_state client ost1 "\(FULL\|IDLE\)"
+}
+
+test_188() {
+	[[ $(facet_host client) != $(facet_host mds1) ]] ||
+		skip "need mds1 and client on different nodes"
+
+	local mdc="mdc.$FSNAME-MDT0000-mdc-[-0-9a-f]*"
+	local start
+	local mnid
+	local pid
+	local i
+
+	mnid=$($LCTL get_param -n $mdc.import |
+		awk -F'"' '/current_connection:/ { print $2 }')
+	[[ -n "$mnid" ]] || error "no NID for $mdc"
+	$LFS df $MOUNT > /dev/null
+
+	hold_peer_tx_credits $mnid
+
+	# mdc_statfs() sets rq_allow_intr. The statfs gets no credit and
+	# waits on lpni_txq. Let the cached statfs (1s) expire first.
+	sleep 2
+	$LCTL get_param -n $mdc.kbytesfree > /dev/null 2>&1 &
+	pid=$!
+	wait_peer_tx_credits_below 0 $mnid 5 ||
+		error "statfs did not wait for a credit"
+
+	# Interrupt the statfs before it times out. The request MD unlink
+	# takes it off lpni_txq. Without the unlink, the statfs waits until
+	# the delay ends. A background job ignores SIGINT, so use SIGTERM.
+	start=$SECONDS
+	kill -TERM $pid
+	for ((i = 0; i < 20; i++)); do
+		kill -0 $pid 2> /dev/null || break
+		sleep 1
+	done
+	kill -0 $pid 2> /dev/null &&
+		error "interrupted statfs waited for a credit"
+	echo "statfs ended $((SECONDS - start))s after the signal"
+
+	$LCTL net_delay_del -a
+	wait
+}

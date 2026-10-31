@@ -3097,7 +3097,11 @@ EXPORT_SYMBOL(ptlrpc_req_xid);
  * @request: request to unregister
  * @async: If true, do not wait for unregister to finish
  *
- * Disengage the client's reply buffer from the network.
+ * Disengage the client's reply buffer from the network. After a timeout,
+ * an abort, a mark for resend, or an interrupt of a request with
+ * rq_allow_intr, also unlink the request MD.
+ * request_out_callback() can run synchronously from the unlink, so the
+ * caller must not hold rq_lock.
  * NB does _NOT_ unregister any client-side bulk.
  * IDEMPOTENT, but _not_ safe against concurrent callers.
  * The request owner (i.e. the thread doing the I/O) must call...
@@ -3106,6 +3110,8 @@ EXPORT_SYMBOL(ptlrpc_req_xid);
  */
 static int ptlrpc_unregister_reply(struct ptlrpc_request *request, int async)
 {
+	bool unlink_req;
+
 	/*
 	 * Might sleep.
 	 */
@@ -3124,6 +3130,25 @@ static int ptlrpc_unregister_reply(struct ptlrpc_request *request, int async)
 		RETURN(1);
 
 	LNetMDUnlink(request->rq_reply_md_h);
+
+	/*
+	 * After a timeout, an abort, a mark for resend or an interrupt of a
+	 * request with rq_allow_intr, ptlrpc uses no reply to this send.
+	 * Also unlink the request MD. LNet then cancels the request if it
+	 * still waits for a credit or for peer discovery. Do not unlink in
+	 * other cases. LNet reports each send of an unlinked MD as failed,
+	 * also a send that the LND completes. request_out_callback() then
+	 * sets rq_net_err, and a request with a reply fails. A request with
+	 * rq_intr but no rq_allow_intr can still get its reply.
+	 */
+	spin_lock(&request->rq_lock);
+	unlink_req = (request->rq_timedout || request->rq_err ||
+		      request->rq_resend ||
+		      (request->rq_intr && request->rq_allow_intr)) &&
+		     !request->rq_req_unlinked;
+	spin_unlock(&request->rq_lock);
+	if (unlink_req)
+		LNetMDUnlink(request->rq_req_md_h);
 
 	/*
 	 * Let's check it once again.

@@ -59,8 +59,16 @@ void request_out_callback(struct lnet_event *ev)
 
 	if (ev->type == LNET_EVENT_UNLINK || ev->status != 0) {
 		/* Failed send: make it seem like the reply timed out, just
-		 * like failing sends in client.c does currently...  */
-		req->rq_net_err = 1;
+		 * like failing sends in client.c does currently...
+		 * ptlrpc_unregister_reply() can unlink the request MD of a
+		 * request marked for resend or aborted. LNet then cancels the
+		 * send, or reports a completed send as failed. Such a request
+		 * does not use this send. Do not expire it for any failed
+		 * send: a resend sends it again, and an abort completes it
+		 * with rq_status.
+		 */
+		if (!req->rq_resend && !req->rq_err)
+			req->rq_net_err = 1;
 		wakeup = true;
 	}
 
