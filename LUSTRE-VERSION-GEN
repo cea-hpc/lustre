@@ -9,7 +9,7 @@
 # Return lustre version string
 #
 
-DEFAULT_VERSION=2.17.90
+DEFAULT_VERSION=2.17.90-ocean1
 LVF=LUSTRE-VERSION-FILE
 
 LF='
